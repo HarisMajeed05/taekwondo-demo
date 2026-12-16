@@ -1,0 +1,11 @@
+out/
+footage/
+calibration/
+models/
+*.pt
+*.mp4
+*.mkv
+__pycache__/
+calibration_check.png
+*.npz
+.env
