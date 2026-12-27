@@ -64,14 +64,23 @@ def read(reader, frame, roi, allow):
     return "".join(reader.readtext(g, allowlist=allow, detail=0))
 
 
-def people(r, hsv, hm, off, room):
-    """Every person on or near the mat in one frame, as plain arrays."""
+MIRROR = [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]   # left and right keypoints change places in a mirror
+
+
+def people(r, hsv, hm, off, room, mirrored=0):
+    """Every person on or near the mat in one frame, as plain arrays. `mirrored` is the crop width when the model saw
+    the crop flipped, so boxes and keypoints are flipped back."""
     if r.boxes is None or len(r.boxes) == 0 or r.keypoints is None:
         return []
-    boxes = r.boxes.xyxy.cpu().numpy() + np.float32([*off, *off])
+    boxes = r.boxes.xyxy.cpu().numpy().copy()
     conf = r.boxes.conf.cpu().numpy()
-    kp = r.keypoints.xy.cpu().numpy() + np.float32(off)
+    kp = r.keypoints.xy.cpu().numpy().copy()
     kc = r.keypoints.conf.cpu().numpy()
+    if mirrored:
+        boxes[:, [0, 2]] = mirrored - boxes[:, [2, 0]]
+        kp[..., 0] = np.where(kc > 0, mirrored - kp[..., 0], kp[..., 0])
+        kp, kc = kp[:, MIRROR], kc[:, MIRROR]
+    boxes, kp = boxes + np.float32([*off, *off]), kp + np.float32(off)
     out = []
     for b, s, k, c in zip(boxes, conf, kp, kc):
         ank = k[[15, 16]][c[[15, 16]] > 0.3]
@@ -104,6 +113,7 @@ def detect(a, cfg, ref, cap, fps, f0, f1):
            "d_kp": np.full((n, MAXDET, 17, 3), np.nan, np.float32), "d_col": np.zeros((n, MAXDET, 2, HBINS), np.float16),
            "ocr_score": np.full((n, 2), np.nan), "ocr_clock": np.full(n, np.nan)}
     every = max(1, round(fps * OCR_EVERY_S))
+    mirror = getattr(a, "mirror", False)
     batch, done = 4, 0
     j = 0
     while j < n:
@@ -121,19 +131,19 @@ def detect(a, cfg, ref, cap, fps, f0, f1):
             raw["t"][jj] = (f0 + jj) / fps
             if jj % every == 0:
                 for k, team in enumerate(("blue", "red")):
-                    d = digits(read(reader, frame, cfg["roi_" + team], "0123456789"))
+                    d = digits(read(reader, frame, cfg["roi_" + team], "0123456789")) if cfg["roi_" + team] else ""
                     raw["ocr_score"][jj, k] = int(d) if 0 < len(d) <= 2 else np.nan
-                secs = clock_seconds(read(reader, frame, cfg["roi_clock"], "0123456789:"))
+                secs = clock_seconds(read(reader, frame, cfg["roi_clock"], "0123456789:")) if cfg["roi_clock"] else None
                 raw["ocr_clock"][jj] = np.nan if secs is None else secs
             raw["view"][jj] = cv2.matchTemplate(small_gray(frame), ref_small, cv2.TM_CCOEFF_NORMED)[0, 0] > VIEW_MIN
             views.append(raw["view"][jj])
         good = [q for q, v in enumerate(views) if v]
         if good:
-            res = model.predict([frames[q][y0:y1, x0:x1] for q in good], imgsz=imgsz, conf=0.08, iou=0.65, max_det=30,
+            res = model.predict([frames[q][y0:y1, x0:x1][:, ::-1].copy() if mirror else frames[q][y0:y1, x0:x1] for q in good], imgsz=imgsz, conf=0.08, iou=0.65, max_det=30,
                                 device=0 if gpu else "cpu", verbose=False, half=gpu)
             for q, r in zip(good, res):
                 jj = j + q
-                found = people(r, cv2.cvtColor(frames[q], cv2.COLOR_BGR2HSV), hm, (x0, y0), room)
+                found = people(r, cv2.cvtColor(frames[q], cv2.COLOR_BGR2HSV), hm, (x0, y0), room, frames[q][y0:y1, x0:x1].shape[1] if mirror else 0)
                 for m, (s, b, k, col) in enumerate(found):
                     raw["d_conf"][jj, m], raw["d_box"][jj, m], raw["d_kp"][jj, m], raw["d_col"][jj, m] = s, b, k, col
         j += len(frames)

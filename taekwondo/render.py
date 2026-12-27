@@ -650,12 +650,13 @@ def main():
     ap.add_argument("video")
     ap.add_argument("--config", default="calibration/config.json")
     ap.add_argument("--out", default="out")
-    ap.add_argument("--blue-name", default="BLUE")
-    ap.add_argument("--red-name", default="RED")
+    ap.add_argument("--blue-name", help="default: read from the scoreboard")
+    ap.add_argument("--red-name", help="default: read from the scoreboard")
     ap.add_argument("--title", default="")
     ap.add_argument("--subtitle", default="")
     a = ap.parse_args()
-    render(a.video, a.out, a.config, (a.blue_name, a.red_name), a.title, a.subtitle)
+    render(a.video, a.out, a.config, tuple(given or read or fallback for given, read, fallback in
+                 zip((a.blue_name, a.red_name), json.loads(Path(a.config).read_text()).get("names") or (None, None), ("BLUE", "RED"))), a.title, a.subtitle)
 
 
 if __name__ == "__main__":

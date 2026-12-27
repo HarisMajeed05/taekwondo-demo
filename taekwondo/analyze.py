@@ -16,8 +16,8 @@ from .common import (ALERT_M, ANGLES, CLINCH_M, CLOSE_M, FAR_M, HIGH_KICK, MAX_F
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)   # nanmean on empty rows is expected here
 
-KICK_RISE_ON, KICK_RISE = 0.45, 0.75   # an ankle rising this many torso lengths above its resting level starts a kick, it has to reach the second one
-MIN_REACH, MIN_KNEE = 0.5, 135.0       # a kick travels toward the opponent with a leg that straightens out
+KICK_RISE_ON, KICK_RISE = 0.30, 0.35   # an ankle rising this many torso lengths above its resting level starts a kick, it has to reach the second one
+MIN_REACH, MIN_KNEE = 0.5, 90.0        # a kick travels toward the opponent; the pose often misses the knee straightening, so it only has to open past a right angle
 ADV_MS = 0.35         # moving toward the opponent faster than this counts as advancing
 WINDOW_S = 10.0       # window for the initiative bar
 LIMBS = (9, 10, 15, 16)
@@ -436,7 +436,19 @@ def pct(mask, ok):
 
 # ---------------------------------------------------------------- everything together
 
-def derive(raw, cfg, blobs=None, ids=None):
+def merge_kicks(first, second):
+    """The same kick seen by both detection passes counts once, the clearer sighting is kept."""
+    out = list(first)
+    for k in second:
+        same = [i for i, o in enumerate(out) if o["team"] == k["team"] and abs(o["t_peak"] - k["t_peak"]) < 0.4]
+        if not same:
+            out.append(k)
+        elif k["rise"] > out[same[0]]["rise"]:
+            out[same[0]] = k
+    return sorted(out, key=lambda e: e["t_peak"])
+
+
+def derive(raw, cfg, blobs=None, ids=None, extra_kicks=()):
     fps = float(raw["fps"])
     t, n = raw["t"], len(raw["t"])
     h = mat_h(cfg)
@@ -452,7 +464,7 @@ def derive(raw, cfg, blobs=None, ids=None):
     clinch = clinch_flags(t, dist, present)
     ang = joint_angles(kps, present)
     torso, lift, reach, foot, knee, inten = pose_metrics(kps, present, t, fps, ang, height, kp)
-    kicks = find_kicks(t, lift, reach, foot, clinch, ang, fps)
+    kicks = merge_kicks(find_kicks(t, lift, reach, foot, clinch, ang, fps), extra_kicks)
     score_series, scores = scoreboard(raw)
     tag_scores(scores, kicks)
     run = clock_running(raw)
@@ -536,6 +548,31 @@ def signature(a, model=True):
     return {**sig, "model": Path(a.model).name, "imgsz": a.imgsz} if model else sig
 
 
+def mirror_pass(a, cfg, cfg_path, path, first):
+    """A second detection over the same frames with the picture mirrored. The pose model loses different limbs in a
+    mirror image, so kicks it missed the first time often show up. Cached like the first pass."""
+    sig = json.dumps({**signature(a), "mirror": True, "n": len(first["t"])})
+    if path.exists() and not a.redetect:
+        saved = np.load(path)
+        if "meta" in saved.files and str(saved["meta"]) == sig:
+            return {k: saved[k] for k in RAW_KEYS}
+    if a.derive_only and not Path(a.video).exists():
+        return None
+    from .detect import detect
+    cap = cv2.VideoCapture(a.video)
+    fps = float(first["fps"])
+    f0 = int(round(float(first["start"]) * fps))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+    ref = cv2.imread(str(cfg_path.with_name(cfg["ref"])))
+    a.mirror = True
+    raw = detect(a, cfg, ref, cap, fps, f0, f0 + len(first["t"]))
+    a.mirror = False
+    cap.release()
+    raw["fps"], raw["start"] = np.float64(fps), np.float64(first["start"])
+    np.savez_compressed(path, **raw, meta=np.array(sig))
+    return raw
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("video")
@@ -545,10 +582,11 @@ def main():
     ap.add_argument("--model", default="models/yolo26x-pose.pt", help="any ultralytics pose model, models/yolo11m-pose.pt is faster")
     ap.add_argument("--imgsz", type=int, default=1920, help="detector input size, the mat crop is about this wide")
     ap.add_argument("--out", default="out")
-    ap.add_argument("--blue-name", default="BLUE")
-    ap.add_argument("--red-name", default="RED")
+    ap.add_argument("--blue-name", help="default: read from the scoreboard")
+    ap.add_argument("--red-name", help="default: read from the scoreboard")
     ap.add_argument("--redetect", action="store_true", help="run the detector again even if out/detections.npz fits this video")
     ap.add_argument("--derive-only", action="store_true", help="always reuse out/detections.npz, fail if it is missing")
+    ap.add_argument("--one-pass", action="store_true", help="skip the mirrored second detection pass (faster, finds fewer kicks)")
     ap.add_argument("--subtitle", default="", help="line under the names on the intro card")
     ap.add_argument("--no-render", action="store_true")
     a = ap.parse_args()
@@ -556,7 +594,12 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     cfg_path = Path(a.config)
-    cfg = json.loads(cfg_path.read_text())
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else None
+    if cfg is None or (cfg.get("auto") and cfg.get("video") != Path(a.video).name):   # a hand calibration is always kept
+        from .autocal import calibrate
+        cfg = calibrate(a.video, a.config, a.model)
+    names = [given or read or fallback for given, read, fallback in
+             zip((a.blue_name, a.red_name), cfg.get("names") or (None, None), ("BLUE", "RED"))]
 
     if not a.derive_only and not a.redetect and reusable(out / "detections.npz", a, cfg):
         a.derive_only = True
@@ -584,13 +627,18 @@ def main():
     f0 = int(round(float(raw["start"]) * float(raw["fps"])))
     blobs = load_blobs(out / "blobs.npz", a, cfg, len(raw["t"]), f0)
     ids = tracking.identify(raw, cfg)
-    d, ev = derive(raw, cfg, blobs, ids)
+    extra = ()
+    if not a.one_pass:
+        mirrored = mirror_pass(a, cfg, cfg_path, out / "detections_mirror.npz", raw)
+        if mirrored is not None:
+            extra = derive(mirrored, cfg, blobs, tracking.identify(mirrored, cfg))[1]["kicks"]
+    d, ev = derive(raw, cfg, blobs, ids, extra)
     np.savez_compressed(out / "track.npz", **{k: raw[k] for k in ("t", "view", "ocr_score", "ocr_clock")}, **d)
     (out / "events.json").write_text(json.dumps(ev, indent=2))
     print(f"seen {ev['stats']['seen_pct']}  found {len(ev['kicks'])} kicks and {len(ev['scores'])} scores")
     if not a.no_render:
         from . import render
-        render.render(a.video, out, a.config, (a.blue_name, a.red_name), subtitle=a.subtitle)
+        render.render(a.video, out, a.config, tuple(names), subtitle=a.subtitle)
 
 
 if __name__ == "__main__":

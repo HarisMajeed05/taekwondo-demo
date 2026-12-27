@@ -106,12 +106,13 @@ def upright(h):
     return best[1]
 
 
-def fit_mat(frame, clicks):
+def fit_mat(frame, clicks, around=None):
     """Clicks go clockwise around the band. I try every way they could map onto the 8 mat corners,
-    keep the best few and let each one settle on the band. Returns image to mat and the fit cost."""
+    keep the best few and let each one settle on the band. Returns image to mat and the fit cost.
+    around: outline that fixes where the band is looked for; give the same one to compare fits from different corners."""
     clicks = np.float32(clicks)
     k = len(clicks)
-    ring, model = Ring(frame, clicks), octagon()
+    ring, model = Ring(frame, clicks if around is None else around), octagon()
     tries = []
     for subset in itertools.combinations(range(8), k):
         for r in range(k):

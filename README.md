@@ -68,7 +68,9 @@ The last line has to print `True` and my GPU name. I use the WinGet ffmpeg on pu
 
    I keep the audio so the demo has the crowd.
 
-2. Calibrate once per camera angle. I use a frame where both athletes are away from the edges.
+2. Calibration runs by itself. If `calibration/config.json` is missing, or was made automatically for another video, `analyze.py` finds the yellow band of the mat, the score boxes and the athlete names, and measures the two chest protector colours. It saves `calibration_check.png` so I can look at the fit. A hand calibration is always kept as it is.
+
+   If the automatic fit fails (a mat without a yellow band, or a fit cost above 9) it says so and I do it by hand:
 
    ```powershell
    python calibrate.py footage/clip.mp4 --t 50
@@ -79,15 +81,13 @@ The last line has to print `True` and my GPU name. I use the WinGet ffmpeg on pu
    - I click the blue chest protector, then the red one.
    - The window then shows the yellow outer outline and the green inner outline. They have to sit on the band. The fit cost is printed too, 7 or lower is good, above 9 it refuses unless I pass `--force`.
 
-   `calibration/config.json` from an older version does not work, the format changed, so I always calibrate again.
-
 3. Run everything.
 
    ```powershell
-   python analyze.py footage/clip.mp4 --blue-name "ZANDI A." --red-name "BAE J.S." --subtitle "Wuxi 2026 World Taekwondo Grand Slam"
+   python analyze.py footage/clip.mp4 --subtitle "Wuxi 2026 World Taekwondo Grand Slam"
    ```
 
-   Useful options: `--start 10 --end 70` for a slice, `--model models/yolo11m-pose.pt` for a faster, rougher pose model (default `models/yolo26x-pose.pt`), `--imgsz 1280` if the GPU runs out of memory.
+   The names are read off the scoreboard, `--blue-name` and `--red-name` override them. Useful options: `--start 10 --end 70` for a slice, `--model models/yolo11m-pose.pt` for a faster, rougher pose model (default `models/yolo26x-pose.pt`), `--imgsz 1280` if the GPU runs out of memory.
 
 Everything lands in `out/`:
 
@@ -124,7 +124,18 @@ The angle at each joint is the angle between the two limb segments (180 degrees 
 
 ### How a kick is found
 
-A leg counts as a kick when its ankle rises at least 0.75 torso lengths above where that ankle usually rests (30th percentile of the surrounding 3 s), the knee straightens to at least 135 degrees and the foot ends up at least 0.5 torso lengths toward the opponent. Stepping and bouncing stay under that. Both legs inside 0.4 s count once.
+A leg counts as a kick when its ankle rises at least 0.35 torso lengths above where that ankle usually rests (30th percentile of the surrounding 3 s), the foot ends up at least 0.5 torso lengths toward the opponent and the knee opens past 90 degrees. Both legs inside 0.4 s count once.
+
+Detection runs twice, the second time on a mirrored picture, and a kick either pass sees is kept once. The pose model loses different limbs in a mirror image. `--one-pass` skips the second run.
+
+The earlier rule (rise 0.75, knee 135, one pass) reported only real kicks but found fewer than half of them: the pose often misses the knee straightening.
+
+| against 34 clear kicks judged by eye | precision | recall |
+| --- | --- | --- |
+| earlier rule | 100% | 41% |
+| now | 93% | 79% |
+
+The thresholds were chosen on the first 60 s; on the second 60 s they give 91% and 77%. The list of real kicks came from the moments either detector version flagged, so a kick none of them saw is not in it.
 
 ## Iterating without the GPU wait
 
@@ -159,4 +170,6 @@ python render.py footage/clip.mp4 --blue-name "ZANDI A." --red-name "BAE J.S."
 - Kicks come from a rule on ankle rise, reach and knee angle, no training. Fast kicks blur, so some will be missed.
 - Foot speeds are estimates. I assume a 1.75 m athlete and the camera angle shrinks the motion, so the real numbers are usually higher.
 - Distances assume the 8 m octagon from the WT rules. The camera has to stay locked off, I checked this clip and it never moves.
+- The automatic calibration is tested on one match. Against my hand calibration the mat positions differ by 5 cm (median, 17 cm worst), the score boxes and all four score changes are identical.
+- About one kick in five is still missed, mostly in exchanges where both athletes kick at once, and a few reports are wrong (a knee in a clinch, or the other athlete's leg). Treat counts as approximate and check the clips.
 - This is for analysis and coaching, not official scoring.
